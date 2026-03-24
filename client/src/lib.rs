@@ -462,8 +462,11 @@ impl Execution {
         })
     }
 
-    pub fn program(&self) -> String {
-        self.stack.last().expect("execution stack must not be empty").clone()
+    pub fn program(&self) -> Result<String, ClientError> {
+        self.stack
+            .last()
+            .cloned()
+            .ok_or_else(|| ClientError::LogParseError("execution stack is empty".to_string()))
     }
 
     pub fn push(&mut self, new_program: String) {
@@ -472,12 +475,17 @@ impl Execution {
 
     /// Replaces the top of the stack with `next_program` when transitioning to
     /// the next top-level instruction, or simply pops when returning from a CPI.
-    /// This ensures the stack is never left empty between instructions.
-    pub fn pop_or_replace(&mut self, next_program: Option<String>) {
-        self.stack.pop();
+    ///
+    /// Returns `Err(ClientError::LogParseError)` if the stack is empty (which
+    /// would indicate malformed logs) rather than silently proceeding.
+    pub fn pop_or_replace(&mut self, next_program: Option<String>) -> Result<(), ClientError> {
+        self.stack
+            .pop()
+            .ok_or_else(|| ClientError::LogParseError("pop on empty execution stack".to_string()))?;
         if let Some(program) = next_program {
             self.stack.push(program);
         }
+        Ok(())
     }
 }
 
@@ -703,7 +711,7 @@ fn parse_logs_response<T: anchor_lang::Event + anchor_lang::AnchorDeserialize>(
             while let Some(l) = logs_iter.next() {
                 // Parse the log.
                 let (event, new_program, did_pop) = {
-                    if execution.program() == program_id_str {
+                    if execution.program()? == program_id_str {
                         handle_program_log(program_id_str, l)?
                     } else {
                         let (program, did_pop) = handle_system_log(program_id_str, l);
@@ -724,17 +732,28 @@ fn parse_logs_response<T: anchor_lang::Event + anchor_lang::AnchorDeserialize>(
                     // current top-of-stack with that program ID so the stack is never
                     // left empty between sequential top-level instructions. Otherwise
                     // just pop (CPI return or last instruction).
-                    let next_program = logs_iter.peek().and_then(|&next_log| {
+                    let next_program = if let Some(&next_log) = logs_iter.peek() {
                         if next_log.ends_with("invoke [1]") {
-                            regex
+                            // A log ending with "invoke [1]" must match the standard
+                            // format — if it does not, the logs are malformed.
+                            let program_id = regex
                                 .captures(next_log)
                                 .and_then(|c| c.get(1))
-                                .map(|m| m.as_str().to_string())
+                                .ok_or_else(|| {
+                                    ClientError::LogParseError(format!(
+                                        "malformed invoke log: {next_log}"
+                                    ))
+                                })?
+                                .as_str()
+                                .to_string();
+                            Some(program_id)
                         } else {
                             None
                         }
-                    });
-                    execution.pop_or_replace(next_program);
+                    } else {
+                        None
+                    };
+                    execution.pop_or_replace(next_program)?;
                 }
             }
         }
